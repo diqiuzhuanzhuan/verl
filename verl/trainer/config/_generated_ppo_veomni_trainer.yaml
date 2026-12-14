@@ -94,6 +94,8 @@ actor_rollout_ref:
       kl_cov_ratio: 0.0002
       ppo_kl_coef: 0.1
       dro_beta: null
+      mtpo_epsilon: 0.01
+      mtpo_use_dual_clip: false
     clip_ratio_c: 3.0
     loss_agg_mode: token-mean
     loss_scale_factor: null

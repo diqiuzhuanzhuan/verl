@@ -12,15 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU coverage for the dynamically selected DRO policy loss."""
+"""CPU coverage for dynamically selected policy losses."""
+
+import math
 
 import pytest
 import torch
+from tensordict import TensorDict
 
-from verl.trainer.ppo.core_algos import (
-    compute_policy_loss_dro,
-)
+from verl.trainer.ppo.core_algos import compute_policy_loss_dro, get_policy_loss_fn
+from verl.utils import tensordict_utils as tu
 from verl.workers.config.actor import ActorConfig, PolicyLossConfig
+from verl.workers.utils.losses import ppo_loss
 
 
 def _actor_config(*, loss_mode: str, dro_beta=None) -> ActorConfig:
@@ -59,3 +62,81 @@ def test_dro_matches_direct_formula_and_requires_positive_beta():
             "token-mean",
             _actor_config(loss_mode="dro"),
         )
+
+
+@pytest.mark.parametrize("dual_clip,aggregation", [(False, "token-mean"), (True, "seq-mean-token-mean")])
+def test_mtpo_worker_loss_matches_probability_bounds(dual_clip, aggregation):
+    config = ActorConfig(
+        strategy="fsdp",
+        rollout_n=2,
+        ppo_micro_batch_size_per_gpu=1,
+        loss_agg_mode=aggregation,
+        policy_loss=PolicyLossConfig(loss_mode="mtpo", mtpo_epsilon=0.1, mtpo_use_dual_clip=dual_clip),
+    )
+    nan = float("nan")
+    data = TensorDict(
+        {
+            "prompts": torch.zeros(2, 1, dtype=torch.long),
+            "responses": torch.zeros(2, 3, dtype=torch.long),
+            "attention_mask": torch.tensor([[1, 1, 1, 1], [1, 1, 1, 0]]),
+            "response_mask": torch.tensor([[1, 1, 1], [1, 1, 0]]),
+            "old_log_probs": torch.tensor([[0.04, 0.04, 0.9801], [0.25, 0.01, nan]]).log(),
+            "advantages": torch.tensor([[1.0, 1.0, 1.0], [-1.0, -1.0, nan]]),
+            "rollout_is_weights": torch.tensor([[1.0, 2.0, 1.0], [1.0, 1.0, nan]]),
+        },
+        batch_size=[2],
+    )
+    tu.assign_non_tensor(data, dp_size=1, batch_num_tokens=5, global_batch_size=2)
+    log_probs = torch.tensor([0.09, 0.01, 1.0, 0.5, 0.16, 0.09, 0.5]).log().requires_grad_()
+
+    loss, metrics = ppo_loss(config, {"log_probs": log_probs}, data)
+
+    # The positive row clips a probability increase and keeps a decrease. The
+    # negative row clips a decrease and uses the original ratio for an increase,
+    # subject to the optional dual-clip cap.
+    positive_sum = -(0.25**2 / 0.04 + 2 * 0.01 / 0.04 + 1 / 0.9801)
+    negative_sum = 0.45**2 / 0.25 + (3 if dual_clip else 0.09 / 0.01)
+    if aggregation == "token-mean":
+        expected = (positive_sum + negative_sum) / 5
+        positive_denom = negative_denom = 5
+    else:
+        expected = (positive_sum / 3 + negative_sum / 2) / 2
+        positive_denom, negative_denom = 6, 4
+    torch.testing.assert_close(loss, torch.tensor(expected))
+    assert metrics["actor/pg_clipfrac"].aggregate() == pytest.approx(2 / 5)
+    assert metrics["actor/pg_clipfrac_lower"].aggregate() == pytest.approx(1 / 5 if dual_clip else 0.0)
+    loss.backward()
+    torch.testing.assert_close(
+        log_probs.grad,
+        torch.tensor(
+            [
+                0.0,
+                -0.5 / positive_denom,
+                -(1 / 0.9801) / positive_denom,
+                0.0,
+                0.0,
+                0.0 if dual_clip else 9 / negative_denom,
+                0.0,
+            ]
+        ),
+    )
+
+
+def test_mtpo_keeps_rare_token_ratios_and_bounds_finite():
+    config = _actor_config(loss_mode="mtpo")
+    old_log_prob = torch.tensor([[-1000.0, -1000.0, -1000.0, -20.0]], requires_grad=True)
+    log_prob = torch.tensor([[-999.0, -900.0, -0.5, -21.0]], requires_grad=True)
+    advantages = torch.tensor([[1.0, 1.0, 1.0, -1.0]])
+
+    loss, metrics = get_policy_loss_fn("mtpo")(
+        old_log_prob, log_prob, advantages, torch.ones_like(advantages), config=config
+    )
+    # The large ratios hit the numerical cap and the gradient still follows the
+    # original ratio for the first token, even though exp(-1000) underflows.
+    torch.testing.assert_close(loss, torch.tensor((math.exp(-1) - math.e - 2 * math.exp(20)) / 4))
+    assert metrics["actor/mtpo_ratio_capfrac"] == pytest.approx(0.5)
+    assert metrics["actor/mtpo_clipfrac_upper"] == pytest.approx(0.25)
+    assert metrics["actor/mtpo_clipfrac_lower"] == 0.0
+    loss.backward()
+    torch.testing.assert_close(log_prob.grad, torch.tensor([[-math.e / 4, 0.0, 0.0, math.exp(-1) / 4]]))
+    assert old_log_prob.grad is None

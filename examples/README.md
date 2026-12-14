@@ -115,6 +115,7 @@ under `recipe/` instead.
 | `gmpo_trainer/`                    | GMPO                           | `loss_mode=geo_mean`                                |
 | `gpg_trainer/`                     | GPG                            | `adv_estimator=gpg`, `loss_mode=gpg`                |
 | `gspo_trainer/`                    | GSPO                           | `loss_mode=gspo`                                    |
+| `mtpo_trainer/`                    | MTPO-Sqrt                      | `adv_estimator=grpo`, `loss_mode=mtpo`               |
 | `sapo_trainer/`                    | SAPO                           | `loss_mode=sapo`                                    |
 | `otb_trainer/`                     | OTB                            | `adv_estimator=optimal_token_baseline`              |
 | `mtp_trainer/`                     | DAPO + MTP (MiMo-7B)           | `adv_estimator=grpo`, MTP flags                     |

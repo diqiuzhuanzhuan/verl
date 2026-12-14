@@ -79,6 +79,12 @@ policy_loss:
   # Must be set to a positive value when policy_loss.loss_mode is "dro".
   dro_beta: null
 
+  # Clip radius in the MTPO coordinate z = 2 * sqrt(p)
+  mtpo_epsilon: 0.01
+
+  # Apply clip_ratio_c to negative advantages with MTPO
+  mtpo_use_dual_clip: false
+
 # Constant C in Dual-clip PPO; clips when advantage < 0 and ratio > C
 clip_ratio_c: 3.0
 

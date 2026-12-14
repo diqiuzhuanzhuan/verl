@@ -20,6 +20,7 @@ implement PPO-like algorithms.
 
 __all__ = ["register_adv_est", "get_adv_estimator_fn", "AdvantageEstimator"]
 
+import math
 from collections import defaultdict
 from enum import Enum
 from typing import Any, Callable, Optional
@@ -1372,6 +1373,72 @@ def compute_policy_loss_vanilla(
         "actor/pg_clipfrac": pg_clipfrac.detach().item(),
         "actor/ppo_kl": ppo_kl.detach().item(),
         "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach().item(),
+    }
+    return pg_loss, pg_metrics
+
+
+@register_policy_loss("mtpo")
+def compute_policy_loss_mtpo(
+    old_log_prob: torch.Tensor,
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    loss_agg_mode: str = "token-mean",
+    config: Optional[ActorConfig] = None,
+    rollout_is_weights: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Compute the clipped policy loss in the square-root probability coordinates of MTPO."""
+    assert config is not None
+    epsilon = config.policy_loss.mtpo_epsilon
+    if not math.isfinite(epsilon) or epsilon < 0:
+        raise ValueError("mtpo_epsilon must be finite and nonnegative")
+
+    valid = response_mask.bool()
+    dtype = torch.promote_types(torch.promote_types(old_log_prob.dtype, log_prob.dtype), torch.float32)
+    old_log_prob = old_log_prob.detach().to(dtype).masked_fill(~valid, 0.0)
+    log_prob = log_prob.to(dtype).masked_fill(~valid, 0.0)
+    advantages = advantages.masked_fill(~valid, 0.0)
+    log_ratio = log_prob - old_log_prob
+
+    # Divide the sqrt-probability bounds by sqrt(p_old) before squaring.
+    # Keeping the relative radius in log space protects the bounds for rare tokens.
+    log_two = math.log(2.0)
+    log_half_epsilon = math.log(epsilon) - log_two if epsilon else -math.inf
+    log_radius = log_half_epsilon - 0.5 * old_log_prob
+    log_upper = torch.minimum(2 * torch.logaddexp(torch.zeros_like(log_radius), log_radius), -old_log_prob)
+    # log(1 - exp(x)) takes different stable forms near zero and far below it.
+    lower_radius = log_radius.clamp(max=0.0)
+    log_lower = 2 * torch.where(
+        lower_radius < -log_two, torch.log1p(-lower_radius.exp()), torch.log(-lower_radius.expm1())
+    )
+    clip_upper = (advantages > 0) & (log_ratio > log_upper)
+    clip_lower = (advantages < 0) & (log_ratio < log_lower)
+    clip_active = clip_upper | clip_lower
+    clipped_log_ratio = torch.where(clip_upper, log_upper, log_lower)
+    effective_log_ratio = torch.where(clip_active, clipped_log_ratio, log_ratio)
+    dual_clip_active = torch.zeros_like(clip_active)
+    if config.policy_loss.mtpo_use_dual_clip:
+        if not math.isfinite(config.clip_ratio_c) or config.clip_ratio_c <= 1:
+            raise ValueError("clip_ratio_c must be finite and greater than 1 for MTPO dual clipping")
+        log_dual_clip = math.log(config.clip_ratio_c)
+        dual_clip_active = (advantages < 0) & (effective_log_ratio > log_dual_clip)
+        effective_log_ratio = torch.where(dual_clip_active, log_dual_clip, effective_log_ratio)
+
+    # Bound only the final exponent, after selecting the MTPO and dual-clip branches.
+    pg_losses = -advantages * effective_log_ratio.clamp(max=20.0).exp()
+    if rollout_is_weights is not None:
+        pg_losses = pg_losses * rollout_is_weights.masked_fill(~valid, 0.0)
+    pg_loss = agg_loss(
+        loss_mat=pg_losses, loss_mask=response_mask, loss_agg_mode=loss_agg_mode, **config.global_batch_info
+    )
+
+    pg_metrics = {
+        "actor/pg_clipfrac": verl_F.masked_mean(clip_active.float(), response_mask).item(),
+        "actor/pg_clipfrac_lower": verl_F.masked_mean(dual_clip_active.float(), response_mask).item(),
+        "actor/mtpo_clipfrac_upper": verl_F.masked_mean(clip_upper.float(), response_mask).item(),
+        "actor/mtpo_clipfrac_lower": verl_F.masked_mean(clip_lower.float(), response_mask).item(),
+        "actor/mtpo_ratio_capfrac": verl_F.masked_mean((effective_log_ratio > 20.0).float(), response_mask).item(),
+        "actor/ppo_kl": verl_F.masked_mean(-log_ratio.detach(), response_mask).item(),
     }
     return pg_loss, pg_metrics
 
