@@ -52,6 +52,7 @@ from verl.trainer.ppo.checkpoint_callback import build_checkpoint_callback
 from verl.trainer.ppo.core_algos import agg_loss
 from verl.trainer.ppo.metric_utils import (
     RolloutMoELoadBalanceMetricsAccumulator,
+    add_mtpo_upper_clip_rates,
     compute_data_metrics,
     compute_moe_lb_metrics,
     compute_throughout_metrics,
@@ -1878,6 +1879,7 @@ class PPOTrainer(ABC):
         output = rename_dict(output["metrics"], "actor/")
         output["perf/mfu/actor"] = output.pop("actor/mfu")
         actor_metrics = reduce_metrics(output)
+        add_mtpo_upper_clip_rates(actor_metrics)
         metrics.update(actor_metrics)
 
         return batch

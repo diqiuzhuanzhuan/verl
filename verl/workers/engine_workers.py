@@ -41,7 +41,7 @@ from verl.utils.flops_counter import FlopsCounter
 from verl.utils.import_utils import import_external_libs
 from verl.utils.megatron.low_precision import bf16_layers_at_start_end
 from verl.utils.memory_utils import aggressive_empty_cache
-from verl.utils.metric.utils import Metric
+from verl.utils.metric.utils import AggregationType, Metric
 from verl.utils.profiler import DistProfiler, DistProfilerExtension, ProfilerConfig, log_gpu_memory_usage
 from verl.utils.py_functional import append_to_dict
 from verl.utils.qat import dispatch_rollout_weight_quantizer
@@ -361,11 +361,14 @@ class TrainingWorker(Worker, DistProfilerExtension):
                     for key, val in output.items():
                         # flattn dp and micro batch
                         if isinstance(val, list):
-                            output[key] = (
-                                Metric.aggregate_dp(val)
-                                if isinstance(val[0], Metric)
-                                else list(chain.from_iterable(val))
-                            )
+                            if isinstance(val[0], Metric) and val[0].aggregation == AggregationType.COUNT:
+                                output[key] = Metric(AggregationType.COUNT, Metric.aggregate_dp(val))
+                            else:
+                                output[key] = (
+                                    Metric.aggregate_dp(val)
+                                    if isinstance(val[0], Metric)
+                                    else list(chain.from_iterable(val))
+                                )
                     append_to_dict(metrics, output)
 
                 output = tu.get_tensordict(tensor_dict={}, non_tensor_dict={"metrics": metrics}).cpu()

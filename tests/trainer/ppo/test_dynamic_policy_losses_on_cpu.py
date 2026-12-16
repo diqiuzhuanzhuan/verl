@@ -21,7 +21,10 @@ import torch
 from tensordict import TensorDict
 
 from verl.trainer.ppo.core_algos import compute_policy_loss_dro, get_policy_loss_fn
+from verl.trainer.ppo.metric_utils import add_mtpo_upper_clip_rates
 from verl.utils import tensordict_utils as tu
+from verl.utils.metric import AggregationType, Metric, reduce_metrics
+from verl.utils.py_functional import append_to_dict
 from verl.workers.config.actor import ActorConfig, PolicyLossConfig
 from verl.workers.utils.losses import ppo_loss
 
@@ -105,6 +108,10 @@ def test_mtpo_worker_loss_matches_probability_bounds(dual_clip, aggregation):
     torch.testing.assert_close(loss, torch.tensor(expected))
     assert metrics["actor/pg_clipfrac"].aggregate() == pytest.approx(2 / 5)
     assert metrics["actor/pg_clipfrac_lower"].aggregate() == pytest.approx(1 / 5 if dual_clip else 0.0)
+    positive_tokens = metrics["actor/mtpo/p_old_ge_1e-2/positive_tokens"]
+    assert positive_tokens.aggregation == AggregationType.COUNT
+    assert positive_tokens.aggregate() == 3
+    assert metrics["actor/mtpo/p_old_ge_1e-2/upper_clipped_tokens"].aggregate() == 1
     loss.backward()
     torch.testing.assert_close(
         log_probs.grad,
@@ -140,3 +147,45 @@ def test_mtpo_keeps_rare_token_ratios_and_bounds_finite():
     loss.backward()
     torch.testing.assert_close(log_prob.grad, torch.tensor([[-math.e / 4, 0.0, 0.0, math.exp(-1) / 4]]))
     assert old_log_prob.grad is None
+
+
+def test_mtpo_counts_upper_clips_by_old_probability():
+    config = _actor_config(loss_mode="mtpo")
+    old_probs = torch.tensor([[1e-5, 1e-4, 1e-3, 1e-2, 1e-5, 1e-5, 1e-5]])
+    new_probs = torch.tensor([[0.1, 0.1, 1e-3, 0.1, 0.1, 0.1, 1e-5]])
+    advantages = torch.tensor([[1, 1, 1, 1, -1, 1, 1]])
+    response_mask = torch.tensor([[True, True, True, True, True, False, True]])
+
+    _, metrics = get_policy_loss_fn("mtpo")(old_probs.log(), new_probs.log(), advantages, response_mask, config=config)
+    expected = {
+        "p_old_lt_1e-4": (2, 1),
+        "p_old_1e-4_to_1e-3": (1, 1),
+        "p_old_1e-3_to_1e-2": (1, 0),
+        "p_old_ge_1e-2": (1, 1),
+    }
+    for name, (positive, clipped) in expected.items():
+        assert metrics[f"actor/mtpo/{name}/positive_tokens"].aggregate() == positive
+        assert metrics[f"actor/mtpo/{name}/upper_clipped_tokens"].aggregate() == clipped
+
+
+def test_mtpo_upper_clip_rate_uses_total_counts_and_skips_empty_bins():
+    prefix = "actor/mtpo/p_old_lt_1e-4"
+    positive_key = f"{prefix}/positive_tokens"
+    clipped_key = f"{prefix}/upper_clipped_tokens"
+    metrics = {}
+    for counts, clips in [([10, 990], [1, 9]), ([100, 100], [4, 4])]:
+        minibatch = {}
+        for key, values in [(positive_key, counts), (clipped_key, clips)]:
+            per_rank = [Metric(AggregationType.COUNT, value) for value in values]
+            minibatch[key] = Metric(AggregationType.COUNT, Metric.aggregate_dp(per_rank))
+        append_to_dict(metrics, minibatch)
+
+    metrics["actor/mtpo/p_old_ge_1e-2/positive_tokens"] = Metric(AggregationType.COUNT, 0)
+    metrics["actor/mtpo/p_old_ge_1e-2/upper_clipped_tokens"] = Metric(AggregationType.COUNT, 0)
+    reduce_metrics(metrics)
+    add_mtpo_upper_clip_rates(metrics)
+
+    assert metrics[positive_key] == 1200
+    assert metrics[clipped_key] == 18
+    assert metrics[f"{prefix}/upper_clip_rate"] == pytest.approx(18 / 1200)
+    assert "actor/mtpo/p_old_ge_1e-2/upper_clip_rate" not in metrics

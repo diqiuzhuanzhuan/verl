@@ -42,6 +42,7 @@ from verl.trainer.distillation.losses import is_distillation_enabled
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import AdvantageEstimator, agg_loss
 from verl.trainer.ppo.metric_utils import (
+    add_mtpo_upper_clip_rates,
     compute_data_metrics,
     compute_throughout_metrics,
     compute_timing_metrics,
@@ -1716,6 +1717,7 @@ class RayPPOTrainer:
                             self.checkpoint_manager.update_weights(self.global_steps)
 
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
+                        add_mtpo_upper_clip_rates(actor_output_metrics)
                         metrics.update(actor_output_metrics)
 
                     # Log rollout generations if enabled

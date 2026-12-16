@@ -63,6 +63,7 @@ class AggregationType(Enum):
     SUM = "sum"
     MIN = "min"
     MAX = "max"
+    COUNT = "count"  # Sum across both data-parallel ranks and accumulation steps.
 
 
 NumericType = int, float, torch.Tensor, np.ndarray
@@ -74,10 +75,10 @@ class Metric:
     A metric aggregator for collecting and aggregating numeric values.
 
     This class accumulates numeric values (int, float, or scalar tensors) and computes
-    an aggregate statistic based on the specified aggregation type (MEAN, SUM, MIN, or MAX).
+    an aggregate statistic based on the specified aggregation type (MEAN, SUM, MIN, MAX, or COUNT).
 
     Args:
-        aggregation: The aggregation method to use. Can be a string ("mean", "sum", "min", "max")
+        aggregation: The aggregation method to use. Can be a string ("mean", "sum", "min", "max", "count")
             or an AggregationType enum value.
         value: Optional initial value(s) to add. Can be a single numeric value or a list of values.
 
@@ -128,7 +129,7 @@ class Metric:
         match aggregation:
             case AggregationType.MEAN:
                 return np.mean(values)
-            case AggregationType.SUM:
+            case AggregationType.SUM | AggregationType.COUNT:
                 return np.sum(values)
             case AggregationType.MIN:
                 return np.min(values)
@@ -139,6 +140,9 @@ class Metric:
     def aggregate_dp(cls, metric_lists: list["Metric"]) -> float:
         if not metric_lists:
             raise ValueError("Cannot aggregate an empty list of metrics.")
+        aggregation = metric_lists[0].aggregation
+        if aggregation == AggregationType.COUNT:
+            return sum(sum(metric.values) for metric in metric_lists)
         value_lists = [ml.values for ml in metric_lists]
         if not all(len(ls) == len(value_lists[0]) for ls in value_lists):
             raise ValueError(
@@ -146,7 +150,6 @@ class Metric:
                 f"for dp aggregation: {[len(ls) for ls in value_lists]}"
             )
         value_arrays = np.array(value_lists)  # [num_dp, num_grad_accumulation]
-        aggregation = metric_lists[0].aggregation
         match aggregation:
             case AggregationType.SUM | AggregationType.MEAN:
                 return cls._aggregate(

@@ -33,6 +33,7 @@ import verl.utils.torch_functional as verl_F
 from verl.trainer.config import AlgoConfig
 from verl.utils import as_torch_index, group_mean_std
 from verl.utils.import_utils import deprecated
+from verl.utils.metric import AggregationType, Metric
 from verl.workers.config import ActorConfig
 
 PolicyLossFn = Callable[
@@ -1432,7 +1433,7 @@ def compute_policy_loss_mtpo(
         loss_mat=pg_losses, loss_mask=response_mask, loss_agg_mode=loss_agg_mode, **config.global_batch_info
     )
 
-    pg_metrics = {
+    pg_metrics: dict[str, Any] = {
         "actor/pg_clipfrac": verl_F.masked_mean(clip_active.float(), response_mask).item(),
         "actor/pg_clipfrac_lower": verl_F.masked_mean(dual_clip_active.float(), response_mask).item(),
         "actor/mtpo_clipfrac_upper": verl_F.masked_mean(clip_upper.float(), response_mask).item(),
@@ -1440,6 +1441,19 @@ def compute_policy_loss_mtpo(
         "actor/mtpo_ratio_capfrac": verl_F.masked_mean((effective_log_ratio > 20.0).float(), response_mask).item(),
         "actor/ppo_kl": verl_F.masked_mean(-log_ratio.detach(), response_mask).item(),
     }
+    # Count positive-advantage token visits by the old policy's probability.
+    boundaries = old_log_prob.new_tensor([1e-4, 1e-3, 1e-2]).log()
+    bins = torch.bucketize(old_log_prob.flatten(), boundaries, right=True)
+    positive = (valid & (advantages > 0)).flatten()
+    flags = torch.stack((positive, (valid & clip_upper).flatten()))
+    counts = bins.new_zeros((2, 4))
+    counts.scatter_add_(1, bins.expand(2, -1), flags.to(counts.dtype))
+    positive_counts, clipped_counts = counts.tolist()
+    bin_names = ("p_old_lt_1e-4", "p_old_1e-4_to_1e-3", "p_old_1e-3_to_1e-2", "p_old_ge_1e-2")
+    for name, positive_count, clipped_count in zip(bin_names, positive_counts, clipped_counts, strict=True):
+        prefix = f"actor/mtpo/{name}"
+        pg_metrics[f"{prefix}/positive_tokens"] = Metric(AggregationType.COUNT, positive_count)
+        pg_metrics[f"{prefix}/upper_clipped_tokens"] = Metric(AggregationType.COUNT, clipped_count)
     return pg_loss, pg_metrics
 
 

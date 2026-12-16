@@ -57,6 +57,16 @@ def reduce_metrics(metrics: dict[str, list[Any]]) -> dict[str, Any]:
     return reduce_metrics(metrics)
 
 
+def add_mtpo_upper_clip_rates(metrics: dict[str, Any]) -> None:
+    """Derive per-bin rates from the aggregated MTPO token counts."""
+    rates = {}
+    for key, count in metrics.items():
+        if key.startswith("actor/mtpo/") and key.endswith("/positive_tokens") and count > 0:
+            prefix = key.removesuffix("/positive_tokens")
+            rates[f"{prefix}/upper_clip_rate"] = metrics[f"{prefix}/upper_clipped_tokens"] / count
+    metrics.update(rates)
+
+
 def _compute_response_info(batch: DataProto) -> dict[str, Any]:
     """
     Computes information about prompts and responses from a batch.
