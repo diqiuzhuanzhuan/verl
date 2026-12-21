@@ -129,6 +129,28 @@ def test_mtpo_worker_loss_matches_probability_bounds(dual_clip, aggregation):
     )
 
 
+@pytest.mark.parametrize("floor", [0.0, 0.1])
+def test_mtpo_min_clip_ratio(floor):
+    config = ActorConfig(
+        strategy="fsdp",
+        rollout_n=1,
+        ppo_micro_batch_size_per_gpu=1,
+        policy_loss=PolicyLossConfig(loss_mode="mtpo", mtpo_min_clip_ratio=floor),
+    )
+    old = torch.tensor([[0.5, 0.9, 0.5, 0.9, 0.001, 0.001]])
+    ratios = torch.tensor([[1.05, 0.95, 1.15, 0.85, 1.2, 0.8]])
+    advantages = torch.tensor([[1.0, -1.0, 1.0, -1.0, 1.0, -1.0]])
+    log_prob = (old * ratios).log().requires_grad_()
+    loss, _ = get_policy_loss_fn("mtpo")(old.log(), log_prob, advantages, torch.ones_like(old), config=config)
+    loss.backward()
+    expected = torch.tensor([[-1.05, 0.95, 0.0, 0.0, -1.2, 0.8]]) / 6
+    if floor == 0:
+        expected[:, :2] = 0
+    torch.testing.assert_close(log_prob.grad, expected)
+    if floor == 0.1:
+        torch.testing.assert_close(loss, torch.tensor((-1.05 + 0.95 - 1.1 + 0.9 - 1.2 + 0.8) / 6))
+
+
 def test_mtpo_keeps_rare_token_ratios_and_bounds_finite():
     config = _actor_config(loss_mode="mtpo")
     old_log_prob = torch.tensor([[-1000.0, -1000.0, -1000.0, -20.0]], requires_grad=True)

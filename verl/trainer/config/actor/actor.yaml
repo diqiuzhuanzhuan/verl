@@ -82,6 +82,9 @@ policy_loss:
   # Clip radius in the MTPO coordinate z = 2 * sqrt(p)
   mtpo_epsilon: 0.01
 
+  # Minimum relative clip radius on each side of ratio 1 (0 disables the floor)
+  mtpo_min_clip_ratio: 0.1
+
   # Apply clip_ratio_c to negative advantages with MTPO
   mtpo_use_dual_clip: false
 

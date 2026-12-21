@@ -1393,6 +1393,9 @@ def compute_policy_loss_mtpo(
     epsilon = config.policy_loss.mtpo_epsilon
     if not math.isfinite(epsilon) or epsilon < 0:
         raise ValueError("mtpo_epsilon must be finite and nonnegative")
+    min_clip = config.policy_loss.mtpo_min_clip_ratio
+    if not 0 <= min_clip <= 1:
+        raise ValueError("mtpo_min_clip_ratio must be in [0, 1]")
 
     valid = response_mask.bool()
     dtype = torch.promote_types(torch.promote_types(old_log_prob.dtype, log_prob.dtype), torch.float32)
@@ -1406,12 +1409,14 @@ def compute_policy_loss_mtpo(
     log_two = math.log(2.0)
     log_half_epsilon = math.log(epsilon) - log_two if epsilon else -math.inf
     log_radius = log_half_epsilon - 0.5 * old_log_prob
-    log_upper = torch.minimum(2 * torch.logaddexp(torch.zeros_like(log_radius), log_radius), -old_log_prob)
+    log_upper = 2 * torch.logaddexp(torch.zeros_like(log_radius), log_radius)
+    log_upper = torch.minimum(log_upper.clamp_min(math.log1p(min_clip)), -old_log_prob)
     # log(1 - exp(x)) takes different stable forms near zero and far below it.
     lower_radius = log_radius.clamp(max=0.0)
     log_lower = 2 * torch.where(
         lower_radius < -log_two, torch.log1p(-lower_radius.exp()), torch.log(-lower_radius.expm1())
     )
+    log_lower = log_lower.clamp_max(math.log1p(-min_clip) if min_clip < 1 else -math.inf)
     clip_upper = (advantages > 0) & (log_ratio > log_upper)
     clip_lower = (advantages < 0) & (log_ratio < log_lower)
     clip_active = clip_upper | clip_lower

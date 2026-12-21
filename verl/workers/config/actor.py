@@ -86,6 +86,7 @@ class PolicyLossConfig(BaseConfig):
         ppo_kl_coef (float): KL divergence penalty coefficient.
         dro_beta (Optional[float]): Quadratic log-ratio penalty for DRO. Required when loss_mode is 'dro'.
         mtpo_epsilon (float): Clip radius in square-root probability coordinates for MTPO.
+        mtpo_min_clip_ratio (float): Minimum relative clip radius on each side of ratio 1.
         mtpo_use_dual_clip (bool): Apply the actor's clip_ratio_c to negative advantages in MTPO.
         rollout_correction (RolloutCorrectionConfig): Configuration for rollout correction.
     """
@@ -99,6 +100,7 @@ class PolicyLossConfig(BaseConfig):
     dro_beta: Optional[float] = None
     rollout_correction: RolloutCorrectionConfig = field(default_factory=RolloutCorrectionConfig)
     mtpo_epsilon: float = 0.01
+    mtpo_min_clip_ratio: float = 0.1
     mtpo_use_dual_clip: bool = False
 
 
